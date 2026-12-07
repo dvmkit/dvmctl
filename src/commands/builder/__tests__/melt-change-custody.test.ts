@@ -604,6 +604,27 @@ describe("builder payout change at the command and private disk boundary", () =>
     if (variant !== "no answer") expect(captured()).toContain("melt_pending_fresh_quote_contradicts");
   });
 
+  it.each(["PENDING", "PAID"])("with the mint unreachable, lets an operator acknowledgement quiet a recorded %s melt only if it never paid", async recorded => {
+    if (recorded === "PENDING") { mint.fixture.state = "PENDING"; mint.fixture.freshState = "PENDING"; }
+    else mocked.mark.mockRejectedValue(new Error("admin endpoint unavailable"));
+    await (await processObjects()).run().catch(() => undefined);
+    const { op } = await reopened();
+    expect(op).toMatchObject({ payment: recorded, acknowledged: false });
+
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 2 * 24 * 60 * 60 * 1000 });
+    try {
+      await (await processObjects()).run({ acknowledgeStuck: op.quote, reason: "mint is gone" });
+      const { DvmError } = await import("@dvmkit/sdk/internal");
+      mocked.wallet.mockRejectedValue(new DvmError("cashu_mint_unreachable", "Cannot connect to mint", "Try again later."));
+      const sweep = (await processObjects()).run();
+      if (recorded === "PENDING") await sweep;
+      else await expect(sweep).rejects.toMatchObject({ code: "batches_failed" });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await reopened()).op).toMatchObject({ payment: recorded, acknowledged: false });
+  });
+
   it("keeps a failed held-change refresh on an acknowledged melt at error level", async () => {
     const states = vi.spyOn(mint.wallet, "checkProofsStates").mockRejectedValueOnce(new Error("checkstate unavailable"));
     await (await processObjects()).run();

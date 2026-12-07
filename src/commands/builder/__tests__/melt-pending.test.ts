@@ -1591,11 +1591,56 @@ describe("dvmctl melt-pending", () => {
       expect(vi.mocked(output.json).mock.calls[0][0]).toMatchObject({ acknowledged_melts: 0 });
     });
 
-    it("keeps alarming on an acknowledged quote once the mint stops answering", async () => {
+    // The real SDK check runs here: which of its errors means "unreachable" is
+    // the package contract this hold depends on.
+    async function unreachableMint() {
+      const actual = await vi.importActual<typeof SdkInternal>("@dvmkit/sdk/internal");
+      vi.mocked(melt.checkMeltQuoteState).mockImplementation(actual.checkMeltQuoteState);
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 404 })));
+    }
+
+    it("holds an acknowledged quote without failing the run while its mint is unreachable", async () => {
+      const { getPendingBatches, markMelted } = setHappyPath();
+      getPendingBatches.mockResolvedValue({ batches: [BATCH] });
+      vi.mocked(meltLog.readInFlight).mockReturnValue([stuck(3 * DAY_MS)]);
+      await unreachableMint();
+      const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+      await meltPending("dvm", { endpoint: "https://dvm.example" });
+
+      expect(loggedLevels(error)).toContain("melt_pending_recovery_check_failed");
+      expect(loggedLevels(log)).toContain("melt_pending_batch_acknowledged");
+      expect(melt.fetchMeltQuote).not.toHaveBeenCalled();
+      expect(markMelted).not.toHaveBeenCalled();
+      expect(meltLog.appendPostMelt).not.toHaveBeenCalled();
+      expect(vi.mocked(output.json).mock.calls[0][0]).toMatchObject({
+        batches_failed: 0,
+        acknowledged_melts: 1,
+        acknowledged_sats: 60,
+      });
+    });
+
+    it("still fails the run for an unacknowledged quote whose mint is unreachable", async () => {
+      const { getPendingBatches } = setHappyPath();
+      getPendingBatches.mockResolvedValue({ batches: [BATCH] });
+      vi.mocked(meltLog.readInFlight).mockReturnValue([stuck(3 * DAY_MS, false)]);
+      await unreachableMint();
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+      await expect(meltPending("dvm", { endpoint: "https://dvm.example" })).rejects.toMatchObject({
+        code: "batches_failed",
+      });
+    });
+
+    it("keeps alarming on an acknowledged quote a reachable mint cannot report on", async () => {
       const { getPendingBatches } = setHappyPath();
       getPendingBatches.mockResolvedValue({ batches: [BATCH] });
       vi.mocked(meltLog.readInFlight).mockReturnValue([stuck(3 * DAY_MS)]);
-      vi.mocked(melt.checkMeltQuoteState).mockRejectedValue(new Error("mint unreachable"));
+      vi.mocked(melt.checkMeltQuoteState).mockRejectedValue(
+        new DvmError("cashu_melt_quote_state_failed", "quote not found", "The mint may be down.")
+      );
       vi.spyOn(console, "log").mockImplementation(() => undefined);
       vi.spyOn(console, "error").mockImplementation(() => undefined);
 
