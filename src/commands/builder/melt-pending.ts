@@ -478,7 +478,7 @@ async function runLockedTick(ctx: CustodyContext): Promise<TickSummary> {
     );
   }
 
-  const acknowledged = recovery.unresolved.filter(isAcknowledgedPending);
+  const acknowledged = recovery.unresolved.filter(isAcknowledgedStuck);
   const summaryBase = {
     tick: new Date().toISOString(),
     dvm_id: ctx.dvmId,
@@ -621,13 +621,14 @@ async function meltBatchChunks(
   });
   for (const entry of heldEntries) {
     const ageMs = Math.max(0, Date.now() - entry.ts);
-    if (isAcknowledgedPending(entry)) {
+    if (isAcknowledgedStuck(entry)) {
       skipped = true;
       logEvent(ctx, "melt_pending_batch_acknowledged", {
         mint_url: entry.mintUrl,
         quote_id: entry.quoteId,
         row_ids: entry.rowIds,
         age_ms: ageMs,
+        pending_reason: entry.pendingReason,
         reason: entry.acknowledged.reason,
         acknowledged_at: new Date(entry.acknowledged.ts).toISOString(),
       });
@@ -640,7 +641,7 @@ async function meltBatchChunks(
       row_ids: entry.rowIds,
       age_ms: ageMs,
       pending_reason: entry.pendingReason,
-      ...(alarmed && (entry.pendingReason === "mint_pending" || entry.pendingReason === "mint_unpaid")
+      ...(alarmed && canAcknowledge(entry.pendingReason)
         ? {
             hint: `If the mint will not resolve this quote, record that with \`dvmctl melt-pending ${ctx.handle} --acknowledge-stuck ${entry.quoteId} --reason "<why>"\`; its rows stay held and recovery keeps checking it.`,
           }
@@ -1117,26 +1118,36 @@ async function runRecovery(
 }
 
 /**
- * Why recovery left a melt unresolved. Acknowledgement silences alarms for
- * PENDING and UNPAID observations without releasing rows. The other reasons
- * mean the mint was unreachable, broke protocol, or paid while the DVM refused
- * the preimage, so sats may already have left without the rows being marked
- * melted. Those keep alarming.
+ * Why recovery left a melt unresolved. Acknowledgement silences alarms for a
+ * PENDING or UNPAID answer, and for a mint that cannot be reached at all: the
+ * operator already accepted the loss, and a dead mint would otherwise fail
+ * every run for good. Rows stay held and the quote is checked on every tick.
+ * The other reasons mean the mint answered wrongly or paid without the rows
+ * being marked melted. Those keep alarming.
  */
 type PendingReason =
   | "mint_pending"
   | "mint_unpaid"
+  | "mint_unreachable"
   | "check_failed"
   | "paid_no_preimage"
   | "mark_melted_failed";
 
 type UnresolvedMelt = InFlightMelt & { pendingReason: PendingReason };
 
-function isAcknowledgedPending(
+function isAcknowledgedStuck(
   entry: UnresolvedMelt
 ): entry is UnresolvedMelt & Required<Pick<InFlightMelt, "acknowledged">> {
-  return !!entry.acknowledged &&
-    (entry.pendingReason === "mint_pending" || entry.pendingReason === "mint_unpaid");
+  return !!entry.acknowledged && canAcknowledge(entry.pendingReason);
+}
+
+function canAcknowledge(reason: PendingReason): boolean {
+  return reason === "mint_pending" || reason === "mint_unpaid" || reason === "mint_unreachable";
+}
+
+/** The wallet could not load this mint, so nothing it said can be evidence. */
+function isMintUnreachable(err: unknown): boolean {
+  return err instanceof DvmError && err.code === "cashu_mint_unreachable";
 }
 
 async function recoverOwned(ctx: CustodyContext, op: CustodyOperation): Promise<"recovered" | PendingReason> {
@@ -1152,7 +1163,8 @@ async function recoverOwned(ctx: CustodyContext, op: CustodyOperation): Promise<
   } catch (err) {
     if (freshPayment(ctx, op, observed, err) !== "settled") {
       logErr(ctx, "melt_pending_recovery_check_failed", new Error("Fresh quote or change evidence validation failed"), { quote_id: op.quote });
-      return "check_failed";
+      // A recorded PAID means the sats left, whether or not the mint still answers.
+      return isMintUnreachable(err) && op.payment !== "PAID" ? "mint_unreachable" : "check_failed";
     }
     changeUnresolved = true;
   }
@@ -1187,7 +1199,7 @@ async function recoverOne(
       mint_url: entry.mintUrl,
       quote_id: entry.quoteId,
     });
-    return "check_failed";
+    return isMintUnreachable(err) ? "mint_unreachable" : "check_failed";
   }
   if (quote.state === "PENDING") {
     logEvent(ctx, "melt_pending_recovery_pending", {
